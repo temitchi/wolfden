@@ -1,9 +1,10 @@
 // Cloudflare Pages Function: GET /api/turn
 // Hands the game short-lived TURN login details so players on strict networks can still connect.
-// Needs two secrets set in Cloudflare (Settings > Variables and Secrets):
-//   TURN_KEY_ID         the TURN key's ID
-//   TURN_KEY_API_TOKEN  the TURN key's secret (shown once when you create the key)
-// Without them it answers { iceServers: null } and the game carries on with direct connections only.
+// Needs two settings in Cloudflare (Settings > Variables and Secrets):
+//   TURN_KEY_ID         the TURN app's ID
+//   TURN_KEY_API_TOKEN  the TURN app's API token (shown once when you create it)
+// If anything is wrong it answers { iceServers: null, problem: "..." } and the game
+// carries on with direct connections only.
 
 const TTL = 6 * 60 * 60; // credentials last 6 hours: longer than any game night
 
@@ -16,22 +17,31 @@ export async function onRequestGet({ request, env }) {
   const site = request.headers.get('Sec-Fetch-Site');
   if (site === 'cross-site' || site === 'same-site') return reply({ iceServers: null }, 403);
 
-  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return reply({ iceServers: null, sees: Object.keys(env).filter(k => k !== 'ASSETS') });
+  // trim() removes stray spaces or line breaks picked up when pasting
+  const id = (env.TURN_KEY_ID || '').trim();
+  const token = (env.TURN_KEY_API_TOKEN || '').trim();
+  if (!id || !token) {
+    return reply({ iceServers: null, problem: 'settings missing', sees: Object.keys(env).filter(k => k !== 'ASSETS') });
+  }
 
   try {
-    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`, {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(id)}/credentials/generate-ice-servers`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ttl: TTL }),
     });
-    if (!r.ok) return reply({ iceServers: null }, 502);
+    if (!r.ok) {
+      const hint = r.status === 401 || r.status === 403 ? 'API token not accepted'
+        : r.status === 404 ? 'App ID not found' : 'Cloudflare TURN error';
+      return reply({ iceServers: null, problem: `${hint} (${r.status})` }, 502);
+    }
     const data = await r.json();
     // browsers refuse port 53, so drop any address that uses it
     const iceServers = (data.iceServers || []).map(s => ({
       ...s, urls: [].concat(s.urls).filter(u => !/:53(\?|$)/.test(u)),
     })).filter(s => s.urls.length);
     return reply({ iceServers, ttl: TTL });
-  } catch {
-    return reply({ iceServers: null }, 502);
+  } catch (e) {
+    return reply({ iceServers: null, problem: 'could not reach Cloudflare TURN: ' + (e && e.message || e) }, 502);
   }
 }
