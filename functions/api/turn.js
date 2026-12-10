@@ -1,4 +1,3 @@
-js
 // Cloudflare Pages Function: GET /api/turn
 // Hands the game short-lived TURN login details so players on strict networks can still connect.
 // Needs two secrets set in Cloudflare (Settings > Variables and Secrets):
