@@ -24,6 +24,9 @@ Third-party components bundled in this file:
    - IM Fell English: The Fell Types are digitally reproduced by Igino Marini (www.iginomarini.com). Copyright Google Inc.
    - Alegreya Sans: Copyright 2013 The Alegreya Sans Project Authors (https://github.com/huertatipografica/Alegreya-Sans)
    The fonts are embedded unmodified. They may not be sold on their own.
+
+3) obscenity (chat word filter, bundled as profanity.js)
+{read('vendor/OBSCENITY-LICENSE.txt').replace('--', '- -')}
 -->
 """
 import re
@@ -64,6 +67,7 @@ html = f"""<!DOCTYPE html>
 {js('engine.js')}
 {js('art.js')}
 {js('sfx.js')}
+{js('profanity.js')}
 {js('app.js')}
 </body></html>
 """

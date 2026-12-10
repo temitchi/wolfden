@@ -11,6 +11,34 @@ const LS = {
 const rid = (n = 10) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => (b % 36).toString(36)).join('');
 const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[b % 24]).join('');
 
+// Old address: send people from GitHub Pages to wherever site-config.js says the game lives now.
+(() => { try {
+  const target = new URL(SITE_CONFIG.url);
+  if (location.hostname.endsWith('.github.io') && location.hostname !== target.hostname) location.replace(target.href + location.search + location.hash);
+} catch {} })();
+
+// ---------- connection helpers (TURN relay) ----------
+// /api/turn (a Cloudflare Pages Function) gives short-lived relay logins. If it isn't there
+// (GitHub Pages, opening the file directly, not set up yet) the game uses direct connections only.
+const ICE = { servers: null, at: 0, ttl: 0, pending: null };
+function fetchIce() {
+  if (ICE.pending) return ICE.pending;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost') return Promise.resolve();
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 2500);
+  ICE.pending = fetch('api/turn', { signal: ctl.signal, cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(d => { if (d && Array.isArray(d.iceServers) && d.iceServers.length) { ICE.servers = d.iceServers; ICE.at = Date.now(); ICE.ttl = (d.ttl || 3600) * 1000; } })
+    .catch(() => {}).finally(() => { clearTimeout(t); ICE.pending = null; });
+  return ICE.pending;
+}
+// wait (briefly) for fresh relay details before opening a connection
+function iceReady() {
+  if (ICE.servers && Date.now() - ICE.at < ICE.ttl / 2) return Promise.resolve();
+  return Promise.race([fetchIce(), new Promise(r => setTimeout(r, 2600))]);
+}
+const peerOpts = () => ICE.servers ? { debug: 0, config: { iceServers: ICE.servers } } : { debug: 0 };
+fetchIce();
+
 // ---------- tiny DOM helper (all text goes through textContent) ----------
 function h(tag, attrs, ...kids) {
   const [t, ...cls] = tag.split('.');
@@ -48,7 +76,10 @@ const Store = (() => {
   let lic = LS.get(KEY) || [];                       // [{ key, product, via, checked }]
   const save = () => LS.set(KEY, lic);
   const on = C.shopEnabled !== false;
+  // shopEnabled:false = purely free build: no shop, no paid roles or cosmetics, even on devices that own them.
+  // Saved licences are kept, so they come back when the shop is switched on.
   const owned = () => new Set(on ? lic.map(l => l.product) : []);
+  const visible = () => on;
   const has = p => owned().has(p);
   const packs = () => Object.entries(C.products).filter(([k, p]) => p.kind === 'roles' && has(k)).map(([, p]) => p.pack);
 
@@ -122,7 +153,7 @@ const Store = (() => {
   }
   setTimeout(refresh, 3000);
 
-  return { C, on, has, packs, style, setStyle, redeem, remove, list: () => lic.slice(), BACK_NEEDS, FRAME_NEEDS, FRAME_NAMES, can };
+  return { C, on, visible, has, packs, style, setStyle, redeem, remove, list: () => lic.slice(), BACK_NEEDS, FRAME_NEEDS, FRAME_NAMES, can };
 })();
 
 // called when what you own or your look changes
@@ -149,7 +180,7 @@ function hostSave() {
   if (!host) return;
   const g = host.game ? { ...host.game, rng: undefined } : null;
   LS.set('wolfden-host', { code: host.code, lobby: host.lobby, settings: host.settings,
-    rolesTouched: host.rolesTouched, game: g, chat: (host.chat || []).slice(-150), saved: Date.now() });
+    rolesTouched: host.rolesTouched, game: g, chat: (host.chat || []).slice(-150), silenced: [...(host.silenced || [])], saved: Date.now() });
 }
 
 // newly owned pack roles start switched on in Shuffle mode
@@ -182,13 +213,13 @@ function startHosting(name, resume) {
     : { code: newCode(), conns: {}, lobby: [{ id: 'host', name, token: 'host', style: Store.style() }],
       settings: E.defaultSettings(4), rolesTouched: false, game: null };
   if (host.game) host.game.rng = Math.random;
-  host.chat = (saved && saved.chat) || []; host.rate = {}; host.chatKeys = {};
+  host.chat = (saved && saved.chat) || []; host.rate = {}; host.chatKeys = {}; host.silenced = new Set((saved && saved.silenced) || []);
   { const me = host.lobby.find(p => p.id === 'host'); if (me) me.style = Store.style(); }
   host.settings = { ...E.defaultSettings(host.lobby.length), ...host.settings };
   host.settings.allowed = { ...E.defaultSettings(4).allowed, ...(host.settings.allowed || {}) };
   allowOwnedPackRoles();
   ui.myId = 'host'; ui.code = host.code;
-  openHostPeer(0);
+  iceReady().then(() => openHostPeer(0));
 }
 
 const OPEN_TIMEOUT = 6000;
@@ -198,7 +229,7 @@ function openHostPeer(attempt = 0) {
   if (!host) return;
   ui.waitSince ||= Date.now();
   let opened = false;
-  const peer = new Peer(PREFIX + host.code, { debug: 0 });
+  const peer = new Peer(PREFIX + host.code, peerOpts());
   host.peer = peer;
   const retry = (msg, delay) => {
     clearTimeout(timer);
@@ -414,12 +445,28 @@ function sysChat(text, ch = 'all') {
 function fragment(text) {
   return text.split(/\s+/).map((w, i) => ((w.length * 7 + i * 13) % 10) < 4 ? '…' : w).join(' ').replace(/(…\s*){2,}/g, '… ');
 }
+// Chat filter. Swearing and slurs: on by default, always on in public rooms (uses the bundled
+// 'obscenity' word list, which copes with tricks like sh1t). Public rooms also hide links, email
+// addresses and phone numbers, so strangers can't swap contact details or post scam links.
+const LINK_RE = /\b(?:https?:\/\/|www\.)\S+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|gg|io|co|uk|me|tv|xyz|app|dev|ly|link|be|ru|info|biz|us|ca|au|de|fr|nl|to|cc|gl|sh|lol|site|online|store|club)\b(?:\/\S*)?/gi;
+const EMAIL_RE = /[^\s@]+@[^\s@]+\.[a-z]{2,}/gi;
+const PHONE_RE = /(?:\+?\d[\s().-]{0,2}){8,}/g;
+function cleanChat(text, { swear, personal }) {
+  if (personal) text = text.replace(EMAIL_RE, '[email hidden]').replace(LINK_RE, '[link hidden]').replace(PHONE_RE, m => '[number hidden]' + (/\s$/.test(m) ? ' ' : ''));
+  if (swear && window.Profanity) { try { text = Profanity.clean(text); } catch {} }
+  // telling someone to harm themselves is never part of the game, filter on or off
+  text = text.replace(/\b(?:kys|kill\s*(?:your\s*self|yo?urself|urself|yourselves|ya\s*self))\b/gi, m => '*'.repeat(m.length));
+  return text.replace(/\s{2,}/g, ' ').trim();
+}
 function hostChat(pid, ch, text) {
   if (!host) return;
   text = String(text || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
   if (!text) return;
   const r = chatRights(pid);
   if (!r.write.includes(ch)) return;
+  if (host.silenced.has(pid)) { host.conns[pid]?.send({ t: 'error', msg: 'The host has turned off your chat in this room.' }); return; }
+  text = cleanChat(text, { swear: host.settings.chatFilter || host.settings.public, personal: host.settings.public });
+  if (!text) return;
   const now = Date.now(), rl = host.rate[pid] = (host.rate[pid] || []).filter(t => now - t < 8000);
   if (rl.length >= 5) { if (pid !== 'host') host.conns[pid]?.send({ t: 'error', msg: 'Slow down a little.' }); else toast('Slow down a little.'); return; }
   rl.push(now);
@@ -437,6 +484,17 @@ function hostChat(pid, ch, text) {
   if (host.chat.length > 400) host.chat.splice(0, host.chat.length - 400);
   hostSave();
 }
+// The host turns a player's chat off (or back on) for this room. Works from any message they sent.
+function hostSilence(msgId) {
+  if (!host) return;
+  const m = host.chat.find(x => x.id === msgId);
+  const pid = m && m.from;
+  if (!pid || pid === 'host' || pid === 'whisper') return;
+  if (host.silenced.has(pid)) { host.silenced.delete(pid); sysChat(`The host turned ${m.name}\u2019s chat back on.`); }
+  else { host.silenced.add(pid); sysChat(`The host turned off chat for ${m.name}.`); }
+  hostSave();
+}
+const hostHasSilenced = msgId => { const m = host && host.chat.find(x => x.id === msgId); return !!(m && host.silenced.has(m.from)); };
 // what one recipient is allowed to see of a message
 function forRecipient(m, pid) {
   return m.anon && m.from !== pid ? { ...m, from: 'anon-' + m.id } : m;
@@ -503,7 +561,7 @@ function syncPublic() {
 function pubRegister(slot) {
   if (!host || slot >= PUB_SLOTS) { if (host) { host.pubPending = false; toast('All public room slots are busy right now. Try again later.'); } return; }
   host.pubPending = true;
-  const peer = new Peer(PREFIX + 'pub-' + slot, { debug: 0 });
+  const peer = new Peer(PREFIX + 'pub-' + slot, peerOpts());
   const giveUp = setTimeout(() => { try { peer.destroy(); } catch {} if (host && host.pubPending && !host.pub) pubRegister(slot + 1); }, OPEN_TIMEOUT);
   peer.on('open', () => {
     clearTimeout(giveUp);
@@ -543,13 +601,13 @@ function joinRoom(code, name) {
   client = { code, name, token, dead: false, joined: false };
   ui.isHost = false; ui.code = code; ui.screen = 'connecting'; ui.status = 'Finding room ' + code + '…';
   ui.waitSince = Date.now(); render();
-  openClientPeer(0);
+  iceReady().then(() => openClientPeer(0));
 }
 
 function openClientPeer(attempt) {
   if (!client || client.dead) return;
   let opened = false;
-  const peer = new Peer({ debug: 0 });
+  const peer = new Peer(peerOpts());
   client.peer = peer;
   const retry = (msg, delay) => {
     clearTimeout(timer);
@@ -690,9 +748,10 @@ const Chat = (() => {
   const sendBtn = h('button.primary.sm', { type: 'submit' }, 'Send');
   const note = h('p.cnote', {});
   const form = h('form.cform', { onsubmit: e => { e.preventDefault(); const t = input.value.trim(); if (!t) return; sendChat(st.tab, t); input.value = ''; input.focus(); } }, input, sendBtn);
+  const menu = h('div.cmenu', { hidden: true, role: 'dialog', 'aria-label': 'Player options' });
   const sheet = h('section.chatsheet', { 'aria-label': 'Chat' },
     h('header.chead', {}, tabs, unmuteBtn, h('button.ghost.sm', { onclick: () => setOpen(false), 'aria-label': 'Close chat' }, 'Close')),
-    list, note, form, h('p.chint', {}, 'Tap a name to mute that player.'));
+    list, menu, note, form, h('p.chint', {}, 'Tap a name to mute or report that player.'));
   const root = h('div.chat', { hidden: true }, fab, sheet);
   document.body.append(root);
 
@@ -709,8 +768,23 @@ const Chat = (() => {
     if (!m.from) return h('div.msg.sys', {}, m.text);
     const mine = m.from === st.myId;
     return h('div.msg', { class: (mine ? 'mine ' : '') + 'c-' + m.ch },
-      h('button.mname', { onclick: () => { if (mine) return; st.muted.add(m.from); paint(); toast(`Muted ${m.name}. Use "Unmute all" to undo.`); } }, mine ? 'You' : m.name),
+      h('button.mname', { onclick: () => { if (!mine) openMenu(m); } }, mine ? 'You' : m.name),
       h('span.mtext', {}, m.text));
+  }
+  function closeMenu() { menu.hidden = true; menu.replaceChildren(); }
+  function openMenu(m) {
+    const muted = st.muted.has(m.from);
+    const canSilence = ui.isHost && m.from !== 'whisper';
+    const silenced = canSilence && hostHasSilenced(m.id);
+    menu.replaceChildren(
+      h('p.cmname', {}, h('b', {}, m.name), m.anon ? h('span.muted.small', {}, ' (name hidden)') : null),
+      h('div.cmbtns', {},
+        h('button.ghost.sm', { onclick: () => { if (muted) st.muted.delete(m.from); else st.muted.add(m.from); closeMenu(); paint();
+          toast(muted ? `Unmuted ${m.name}.` : `Muted ${m.name}. Only you stop seeing their messages.`); } }, muted ? 'Unmute' : 'Mute'),
+        h('button.ghost.sm', { onclick: () => { closeMenu(); reportPlayer(m, st.msgs); } }, 'Report'),
+        canSilence ? h('button.ghost.sm', { onclick: () => { closeMenu(); hostSilence(m.id); } }, silenced ? 'Turn their chat back on' : 'Turn off their chat') : null,
+        h('button.link.sm', { onclick: closeMenu }, 'Cancel')));
+    menu.hidden = false;
   }
   function paint() {
     tabs.replaceChildren(...st.rights.read.filter(k => k === 'all' || k === 'whispers' || st.msgs.some(m => m.ch === k) || st.rights.write.includes(k)).map(k =>
@@ -751,7 +825,7 @@ const Chat = (() => {
       root.hidden = false; root.classList.toggle('lobby', v.stage === 'lobby');
       paint();
     },
-    reset() { st.msgs = []; st.unread = {}; st.muted.clear(); st.tab = 'all'; setOpen(false); root.hidden = true; },
+    reset() { st.msgs = []; st.unread = {}; st.muted.clear(); st.tab = 'all'; closeMenu(); setOpen(false); root.hidden = true; },
   };
 })();
 
@@ -778,7 +852,7 @@ function startBrowse(name) {
   stopBrowse();
   browse = { name, rooms: {}, done: false, failed: false };
   ui.screen = 'browse'; ui.error = ''; render();
-  const peer = new Peer({ debug: 0 }); browse.peer = peer;
+  const peer = new Peer(peerOpts()); browse.peer = peer;
   const failT = setTimeout(() => { if (browse && browse.peer === peer && !peer.open) { browse.failed = true; browse.done = true; render(); } }, 10000);
   peer.on('open', () => {
     clearTimeout(failT);
@@ -806,7 +880,8 @@ function browseScreen() {
     h('header.browsehead', {}, h('h1', {}, 'Public rooms'),
       h('p.muted', {}, 'Join a game with other players. Everyone talks in the text chat.')),
     h('section.sheet.safety', {}, h('p.small', {},
-      'You’ll be playing with strangers. Keep personal details like your real name, age, location or socials to yourself. Tap a name in chat to mute that player. The room’s host can remove players.')),
+      `You\u2019ll be playing with strangers. Public rooms are for ages ${SC.minAge || 13} and up. Keep personal details like your real name, age, school, location or socials to yourself, and never move a chat to another app for someone you don\u2019t know. Tap a name in chat to mute or report that player. By joining you agree to the `,
+      h('a', { href: '#', onclick: e => { e.preventDefault(); openPage('rules'); } }, 'room rules'), '.')),
     h('section.sheet', {},
       browse.failed ? h('p', {}, 'Couldn’t reach the matchmaking server. Check your connection and try again.')
       : !rooms.length ? (browse.done
@@ -839,6 +914,13 @@ function token(name, dead, st) {
 const star = st => st && st.supporter ? h('span.star', { title: 'Supporter' }, '\u2605') : null;
 
 document.body.prepend(h('div.scenewrap', { 'aria-hidden': 'true' }, ART.scene()));
+// Narrow screens: fill the strip and trim the sides. Wide screens: show the whole height and let the hills run on.
+function fitScene() {
+  const wrap = document.querySelector('.scenewrap'), sv = wrap && wrap.querySelector('svg');
+  if (!sv || !wrap.clientHeight) return;
+  sv.setAttribute('preserveAspectRatio', wrap.clientWidth / wrap.clientHeight > 2.5 ? 'xMidYMax meet' : 'xMidYMax slice');
+}
+fitScene(); addEventListener('resize', fitScene);
 
 // ---------- invite links: …/?room=ABCD ----------
 ui.invite = (() => {
@@ -855,6 +937,23 @@ async function shareInvite(code) {
   catch { prompt('Copy this invite link:', url); }
 }
 
+// ---------- private unlock links: ?unlock=WD1-…,WD1-… ----------
+(async () => {
+  const raw = new URLSearchParams(location.search).get('unlock');
+  if (!raw) return;
+  try { history.replaceState(null, '', location.href.split('?')[0].split('#')[0] + (ui.invite ? '?room=' + ui.invite : '')); } catch {}
+  if (!Store.on) return;                       // free build: unlock links do nothing
+  const got = [], bad = [];
+  for (const code of raw.split(',').map(c => c.trim()).filter(Boolean)) {
+    const r = await Store.redeem(code);
+    if (r.ok) got.push(r.title); else if (!/already/.test(r.error)) bad.push(r.error);
+  }
+  if (got.length) toast('Unlocked on this device: ' + got.join(', '));
+  else if (!bad.length) toast('Everything in that link is already unlocked here.');
+  if (bad.length) toast(bad[0]);
+  render();
+})();
+
 // ---------- feedback ----------
 const SC = (typeof SITE_CONFIG !== 'undefined' && SITE_CONFIG) || {};
 function feedbackUrl() {
@@ -862,6 +961,18 @@ function feedbackUrl() {
   const v = ui.view, screen = ui.screen === 'room' && v ? (v.stage === 'game' ? 'game-' + v.phase : 'lobby') : ui.screen;
   const p = new URLSearchParams({ version: SC.version || '', screen, players: v ? String(v.players.length) : '' });
   return SC.feedbackUrl + (SC.feedbackUrl.includes('?') ? '&' : '?') + p;
+}
+// Report a player: opens the report form with the room, their name and their recent messages filled in.
+// Chat isn't stored anywhere else, so this is the only way Tom sees what was said.
+function reportPlayer(m, msgs) {
+  if (!SC.reportUrl) { toast('Reporting isn\u2019t set up for this copy of the game.'); return; }
+  const LBL = { all: 'Village', wolves: 'Pack', dead: 'Ghosts', whispers: 'Whispers' };
+  const theirs = msgs.filter(x => x.from === m.from).slice(-8).map(x => `[${LBL[x.ch] || x.ch}] ${x.text}`);
+  let text = theirs.join('\n'); if (text.length > 1500) text = '\u2026' + text.slice(-1500);
+  const me = ui.view && ui.view.players && ui.view.players.find(p => p.id === ui.myId);
+  const q = new URLSearchParams({ reported: m.name + (m.anon ? ' (name hidden in game)' : ''), room: ui.code || '', reporter: me ? me.name : '',
+    channel: LBL[m.ch] || m.ch, messages: text || '(no messages)', version: SC.version || '' });
+  window.open(SC.reportUrl + (SC.reportUrl.includes('?') ? '&' : '?') + q, '_blank', 'noopener');
 }
 const feedbackLink = (label = 'Send feedback', cls = 'a.feedback') => SC.feedbackUrl
   ? h(cls, { href: '#', onclick: e => { e.preventDefault(); window.open(feedbackUrl(), '_blank', 'noopener'); } }, label) : null;
@@ -905,12 +1016,86 @@ function render() {
   document.body.className = inGame ? (v.phase === 'night' ? 'night' : v.phase === 'over' ? 'over' : 'day') : 'night';
   $app.replaceChildren(...[
     ui.status && ui.screen !== 'connecting' && v ? waitBox(false) : null,
-    ui.screen === 'shop' && Store.on ? shopScreen()
+    ui.page ? infoPage(ui.page)
+    : ui.screen === 'shop' && Store.visible() ? shopScreen()
     : ui.screen === 'home' ? homeScreen()
     : ui.screen === 'browse' && browse ? browseScreen()
     : ui.screen === 'connecting' || !v ? waitBox(true)
     : v.stage === 'lobby' ? lobbyScreen(v) : gameScreen(v)
   ].filter(Boolean));
+}
+
+// =====================================================================
+// RULES AND PRIVACY PAGES (also reachable as playwolfden.pages.dev/#rules and /#privacy)
+// =====================================================================
+const PAGES_UPDATED = '10 December 2026';
+function openPage(k) { ui.page = k; render(); scrollTo(0, 0); }
+function closePage() { ui.page = null; if (/^#(rules|privacy)$/.test(location.hash)) try { history.replaceState(null, '', location.pathname + location.search); } catch {} render(); }
+{ const m = location.hash.match(/^#(rules|privacy)$/); if (m) ui.page = m[1]; }
+addEventListener('hashchange', () => { const m = location.hash.match(/^#(rules|privacy)$/); if (m) openPage(m[1]); });
+const pageLinks = () => h('p.pagelinks.small', {},
+  `For ages ${SC.minAge || 13} and up. `,
+  h('a', { href: '#rules', onclick: e => { e.preventDefault(); openPage('rules'); } }, 'Rules'), ' · ',
+  h('a', { href: '#privacy', onclick: e => { e.preventDefault(); openPage('privacy'); } }, 'Privacy'));
+const ext = (href, text) => h('a', { href, target: '_blank', rel: 'noopener' }, text);
+function infoPage(k) {
+  const who = SC.contact || 'the person who runs this site';
+  const age = SC.minAge || 13;
+  const back = h('button.ghost', { onclick: closePage }, ui.view ? 'Back to the game' : 'Back');
+  const report = SC.reportUrl ? ext(SC.reportUrl, 'report form') : 'report form';
+  const body = k === 'rules' ? [
+    h('h1', {}, 'Rules'),
+    h('p.muted.small', {}, 'Last updated ' + PAGES_UPDATED),
+    h('p', {}, 'Lying about your role is the whole game. Being cruel to real people isn’t. These rules apply in every room, and especially in public rooms with strangers.'),
+    h('h2', {}, 'Who can play'),
+    h('p', {}, `Wolfden is for ages ${age} and up. If you’re under 18, play with people you know, and tell a parent or another adult you trust if anyone makes you uncomfortable.`),
+    h('h2', {}, 'Not allowed'),
+    h('ul', {},
+      h('li', {}, 'Hate, slurs or attacks on anyone’s race, religion, sexuality, gender, disability or background.'),
+      h('li', {}, 'Threats, harassment or bullying, in or out of character.'),
+      h('li', {}, 'Sexual messages of any kind.'),
+      h('li', {}, 'Asking anyone for personal details (real name, age, school, where they live, photos, socials), or asking them to talk somewhere else.'),
+      h('li', {}, 'Sharing your own or anyone else’s personal details.'),
+      h('li', {}, 'Encouraging anyone to hurt themselves.'),
+      h('li', {}, 'Scams, spam, links, selling things or advertising.'),
+      h('li', {}, 'Anything illegal.')),
+    h('h2', {}, 'Tools you can use'),
+    h('ul', {},
+      h('li', {}, h('b', {}, 'Mute: '), 'tap a name in chat and choose Mute. You stop seeing their messages. Nobody is told.'),
+      h('li', {}, h('b', {}, 'Report: '), 'tap a name and choose Report. The form fills in the room and their recent messages for you.'),
+      h('li', {}, h('b', {}, 'Host controls: '), 'the host can turn off a player’s chat or remove them from the room.'),
+      h('li', {}, h('b', {}, 'Chat filter: '), 'hides swearing and slurs. In public rooms it also hides links, email addresses and phone numbers.')),
+    h('h2', {}, 'What happens after a report'),
+    h('p', {}, `Reports go to ${who}, who reads every one. Chat isn’t saved on any server, so the messages included in your report are the only copy. Where it’s needed, information may be passed to the police or other authorities, especially anything about a child’s safety.`),
+    h('h2', {}, 'If you need help now'),
+    h('ul', {},
+      h('li', {}, 'If someone is in danger, call 999 in the UK (or your local emergency number).'),
+      h('li', {}, 'If an adult is asking a young person for sexual messages, pictures or to meet up, report it to ', ext('https://www.ceop.police.uk/Safety-Centre/', 'CEOP'), ' (UK police).'),
+      h('li', {}, 'Under 19 in the UK and need to talk? ', ext('https://www.childline.org.uk/', 'Childline'), ' is free and confidential: 0800 1111.')),
+    h('p', {}, 'Questions or problems: ', who, '. You can also use the ', report, '.'),
+  ] : [
+    h('h1', {}, 'Privacy'),
+    h('p.muted.small', {}, 'Last updated ' + PAGES_UPDATED),
+    h('p', {}, `Wolfden has no accounts, no ads, no tracking cookies and no analytics. It’s run by ${who}, who is responsible for the information described here.`),
+    h('h2', {}, 'Kept on your own device'),
+    h('p', {}, 'Your browser’s storage keeps your player name, the room you’re in and a code that lets you rejoin, your sound and card style settings, and (if you host) a save of the game in progress so it can resume. Clear this site’s data in your browser to remove it.'),
+    h('h2', {}, 'Shared with other players'),
+    h('p', {}, 'Your name, your votes and your chat messages go to the other players in your room through the host’s browser, as the game needs. Chat isn’t stored on any server. The host’s browser keeps recent messages for up to 12 hours so a game can resume, then they’re replaced.'),
+    h('h2', {}, 'Your internet address'),
+    h('p', {}, 'To connect you, your device shares its internet (IP) address with the other players in your room and with the services that help devices find each other. A technically minded player could see it. An IP address usually shows your rough area, such as your town or region, but not your street address.'),
+    h('h2', {}, 'Services Wolfden uses'),
+    h('ul', {},
+      h('li', {}, h('b', {}, 'Cloudflare'), ' hosts the website and runs the relay that helps players on strict networks connect. ', ext('https://www.cloudflare.com/privacypolicy/', 'Cloudflare’s privacy policy')),
+      h('li', {}, h('b', {}, 'PeerJS'), ' runs the free matchmaking server that introduces players’ devices to each other. It sees connection details, not your chat. ', ext('https://peerjs.com/', 'peerjs.com')),
+      h('li', {}, h('b', {}, 'Google'), ' may be used as a backup connection helper. It sees your IP address only. ', ext('https://policies.google.com/privacy', 'Google’s privacy policy')),
+      h('li', {}, h('b', {}, 'Tally'), ' runs the feedback and report forms. ', ext('https://tally.so/help/privacy-policy', 'Tally’s privacy policy'))),
+    h('h2', {}, 'Feedback and reports'),
+    h('p', {}, 'Feedback includes what you type, the game version and the screen you were on. A report also includes the room code, your name, the reported player’s name and their recent messages. These are kept for up to 12 months, or longer only if needed to deal with a serious safety issue, and may be shared with the police if the law requires it or someone’s safety is at risk.'),
+    h('h2', {}, 'Why, and your rights'),
+    h('p', {}, 'This information is used only to run the game, keep it safe and improve it (in UK data protection law, “legitimate interests”). You can ask for a copy of anything held about you, or for it to be deleted, by contacting ', who, '. If you’re unhappy with how your information is handled, you can complain to the ', ext('https://ico.org.uk/make-a-complaint/', 'Information Commissioner’s Office'), '.'),
+    h('p', {}, `Wolfden is for ages ${age} and up.`),
+  ];
+  return h('div.wrap.infopage', {}, h('section.sheet.prose', {}, body), h('div.row.center-row', {}, back));
 }
 
 function homeScreen() {
@@ -943,7 +1128,7 @@ function homeScreen() {
       h('div.row.split2', {},
         h('button.secondary', { onclick: () => { const n = getName(); if (n) { LS.del('wolfden-host'); startHosting(n, false); } } }, 'Host a game'),
         h('button.secondary', { onclick: () => { const n = getName(); if (n) startBrowse(n); } }, 'Find a public game'))),
-    !Store.on ? null : h('button.shoplink', { onclick: () => { if (nameIn.value.trim()) LS.set('wolfden-name', nameIn.value.trim()); ui.shopFrom = 'home'; ui.screen = 'shop'; render(); } },
+    !Store.visible() ? null : h('button.shoplink', { onclick: () => { if (nameIn.value.trim()) LS.set('wolfden-name', nameIn.value.trim()); ui.shopFrom = 'home'; ui.screen = 'shop'; render(); } },
       h('span.mini.stack', {}, ART.emblem('witch')), h('span', {}, h('b', {}, 'Shop'), h('span.muted.small', {}, ' New roles, card backs and more')),
       Store.packs().length || Store.has('cosmetics') || Store.has('supporter') ? h('span.chip.me', {}, 'Owned items') : null),
     savedHost && Date.now() - savedHost.saved < 12 * 3600e3 ?
@@ -962,7 +1147,8 @@ function homeScreen() {
         h('li', {}, 'Talk it out on voice. Hide your role card before you share your screen.')),
       h('p.muted', {}, 'The host’s device runs the game, so the host should keep this page open. If it gets closed, reopen it and choose Resume hosting.'),
       h('p.small', {}, 'Found a bug or have an idea? ', feedbackLink('Send feedback'), '.'),
-      h('p.muted.small', {}, 'Credits: networking by PeerJS (MIT licence). Fonts: IM Fell English and Alegreya Sans (SIL Open Font License). Full licence notices are in the page source. Werewolf is a traditional party game, also known as Mafia.'))
+      h('p.muted.small', {}, 'Credits: networking by PeerJS (MIT licence). Chat filter by obscenity (MIT licence). Fonts: IM Fell English and Alegreya Sans (SIL Open Font License). Full licence notices are in the page source. Werewolf is a traditional party game, also known as Mafia.')),
+    pageLinks()
   );
 }
 
@@ -975,7 +1161,7 @@ function lobbyScreen(v) {
   const openShop = () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); };
   const rare = k => R[k].weight === 1 ? h('span.rare', {}, 'rare') : null;
   const groups = [['Roles', E.BASE_SPECIALS.filter(k => k !== 'werewolf'), null],
-    ...(Store.on ? [['Night Terrors', E.PACKS.nightTerrors, 'nightTerrors'], ['Whispers', E.PACKS.whispers, 'whispers']] : [])];
+    ...[['Night Terrors', E.PACKS.nightTerrors, 'nightTerrors'], ['Whispers', E.PACKS.whispers, 'whispers']].filter(([, , pk]) => Store.on || packs.includes(pk))];
   const groupHead = (title, pk) => h('h3.packhead', {}, title, pk ? (packs.includes(pk) ? h('span.chip.me', {}, isHost ? 'owned' : 'unlocked by host')
     : isHost ? h('button.ghost.sm', { onclick: openShop }, 'Unlock') : h('span.chip', {}, 'not owned by host')) : null);
   const chipRole = k => h('button.rolechip', { class: (s.allowed[k] ? 'on ' : '') + (locked(k) ? 'locked' : ''), disabled: !isHost || locked(k),
@@ -1030,16 +1216,20 @@ function lobbyScreen(v) {
       isHost ? h('button.ghost.sm', { onclick: () => hostCmd('suggest') }, 'Use the suggested numbers') : null,
       h('h3', {}, 'House rules'),
       toggle('public', 'Public room: list it under “Find a public game” so anyone can join'),
-      s.public ? h('p.small.pubstatus', {}, v.publicListed ? 'Listed publicly. Players can find this room now.' : 'Getting the room listed…') : null,
+      s.public ? h('p.small.pubstatus', {}, v.publicListed ? 'Listed publicly. Players can find this room now.' : 'Getting the room listed…',
+        isHost ? [' As host, tap a name in chat to turn off that player\u2019s chat, or remove them from the player list. ', h('a', { href: '#', onclick: e => { e.preventDefault(); openPage('rules'); } }, 'Room rules'), '.'] : null) : null,
+      s.public
+        ? h('label.tog', {}, h('input', { type: 'checkbox', checked: true, disabled: true }), h('span', {}, 'Chat filter: always on in public rooms. Hides swearing and slurs, plus links, email addresses and phone numbers.'))
+        : toggle('chatFilter', 'Chat filter: hide swearing and slurs in chat'),
       toggle('timers', 'Phase timers: each phase moves on automatically when its time runs out (recommended for public rooms)'),
       toggle('trial', 'Trials: the most-accused player defends themselves before a guilty or innocent vote'),
       toggle('revealOnDeath', 'Reveal a player’s role when they die'),
       toggle('doctorSelf', 'The Doctor may protect themselves'),
       toggle('doctorNoRepeat', 'The Doctor can’t protect the same person two nights running')),
     h('details.sheet.how', {}, h('summary', {}, 'What each role does'),
-      h('div.guide', {}, Object.keys(R).filter(k => Store.on || !R[k].pack).map(k => h('div.gitem', {}, mini(k), h('p', {}, h('b', {}, R[k].name + '. '), R[k].blurb,
+      h('div.guide', {}, Object.keys(R).filter(k => Store.on || !R[k].pack || (v.packs || []).includes(R[k].pack)).map(k => h('div.gitem', {}, mini(k), h('p', {}, h('b', {}, R[k].name + '. '), R[k].blurb,
         h('span.muted.small', {}, ` (${R[k].team === 'outcast' ? 'Outcast' : R[k].team === 'wolves' ? 'Wolf team' : 'Village'}${R[k].pack ? ', ' + packName(R[k].pack) + ' pack' : ''}${R[k].weight === 1 ? ', rare' : ''})`)))))),
-    Store.on ? h('div.row.center-row', {}, h('button.link', { onclick: () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); } }, 'Shop: roles, card backs and frames')) : null,
+    Store.visible() ? h('div.row.center-row', {}, h('button.link', { onclick: () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); } }, Store.on ? 'Shop: roles, card backs and frames' : 'Your items: card backs and frames')) : null,
     h('p.center-text.small', {}, feedbackLink('Something not working? Send feedback')),
     isHost ? h('div.sticky', {},
       v.setupError ? h('p.err.small', {}, v.setupError) : null,

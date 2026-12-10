@@ -280,12 +280,22 @@ const cardBack = (k = 'classic') => svg(backSvg(k).replace(/id="dia"/, `id="dia_
 const vignette = (k) => phase[k] ? svg(phase[k].replace(/id="sun"/, `id="sun_${++uid}"`).replace('url(#sun)', `url(#sun_${uid})`)) : null;
 
 // Background scene: forest & village silhouette along the bottom of the screen
+// The middle 400 units hold the village; on wide screens the hills and pines carry on to each side
+// (tiles alternate mirrored so the hill lines join up), so nothing gets cropped off the top.
+const sceneTiles = () => {
+  let t = '';
+  for (let k = -8; k <= 7; k++) if (k !== 0) t += k % 2 ? `<use href="#sc-tile" transform="translate(${k * 400 + 400},0) scale(-1,1)"/>` : `<use href="#sc-tile" transform="translate(${k * 400},0)"/>`;
+  return t;
+};
 const scene = `<svg viewBox="0 0 400 160" preserveAspectRatio="xMidYMax slice" class="scene">
-  <path d="M0 110 Q100 86 200 104 T400 96 V160 H0Z" fill="var(--hill2)"/>
-  ${pines('var(--hill1)', [[20, 140, 70], [46, 140, 48], [70, 145, 60], [330, 140, 66], [356, 145, 50], [384, 140, 72]])}
+  <g id="sc-tile">
+    <path d="M0 110 Q100 86 200 104 T400 96 V160 H0Z" fill="var(--hill2)"/>
+    ${pines('var(--hill1)', [[20, 140, 70], [46, 140, 48], [70, 145, 60], [330, 140, 66], [356, 145, 50], [384, 140, 72]])}
+    <path d="M0 132 Q120 120 220 136 T400 130 V160 H0Z" fill="var(--hill1)"/>
+  </g>
+  ${sceneTiles()}
   <path d="M150 140 V114 L168 100 L186 114 V140Z M196 140 V118 L212 106 L228 118 V140Z M236 140 V112 L250 102 L264 112 V140Z" fill="var(--hill1)"/>
-  <rect x="160" y="120" width="6" height="6" fill="var(--window)"/><rect x="242" y="118" width="5" height="5" fill="var(--window)"/><rect x="207" y="124" width="5" height="5" fill="var(--window)"/>
-  <path d="M0 132 Q120 120 220 136 T400 130 V160 H0Z" fill="var(--hill1)"/></svg>`;
+  <rect x="160" y="120" width="6" height="6" fill="var(--window)"/><rect x="242" y="118" width="5" height="5" fill="var(--window)"/><rect x="207" y="124" width="5" height="5" fill="var(--window)"/></svg>`;
 
 const svgIcon = inner => svg(`<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">${inner}</svg>`);
 return { emblem, cardBack, vignette, scene: () => svg(scene), BACKS, svgIcon };

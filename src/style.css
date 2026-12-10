@@ -326,3 +326,18 @@ a.button.sm{padding:6px 14px;font-size:.9rem}
 .invite .link{display:block;margin:8px auto 0}
 a.feedback{color:var(--gold);text-decoration:underline;text-underline-offset:3px}
 .fbline{margin-top:12px;color:var(--bone-dim)}
+/* chat: player options (mute / report / host controls) */
+.cmenu{border:1px solid var(--line);background:#1a2040;border-radius:12px;padding:10px 12px;margin:0 0 8px}
+.cmenu[hidden]{display:none}
+.cmname{margin:0 0 8px}
+.cmbtns{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+/* rules and privacy pages */
+.pagelinks{text-align:center;color:var(--bone-dim);margin:18px 0 0}
+.pagelinks a{color:var(--bone)}
+.infopage .prose{line-height:1.55}
+.infopage .prose h1{font:400 2.2rem var(--display);margin:0 0 4px}
+.infopage .prose h2{font:400 1.35rem var(--display);margin:22px 0 6px;color:var(--gold)}
+.infopage .prose ul{padding-left:1.2em;margin:6px 0}
+.infopage .prose li{margin:4px 0}
+.infopage .prose a{color:var(--gold)}
+.safety a,.pubstatus a,.cmenu a{color:var(--gold)}

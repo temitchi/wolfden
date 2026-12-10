@@ -64,7 +64,7 @@ function defaultSettings(n) {
   for (const k of BASE_SPECIALS) if (k !== 'werewolf') allowed[k] = true;
   return { deckMode: 'shuffle', wolves: suggestWolves(n), specials: suggestSpecials(n), allowed,
            roles: suggestRoles(n), revealOnDeath: true, trial: true,
-           doctorSelf: true, doctorNoRepeat: true, timers: false, public: false };
+           doctorSelf: true, doctorNoRepeat: true, timers: false, public: false, chatFilter: true };
 }
 
 const ownedRole = (k, packs) => !ROLES[k].pack || packs.includes(ROLES[k].pack);
