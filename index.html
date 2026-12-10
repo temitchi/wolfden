@@ -41,15 +41,15 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <meta property="og:site_name" content="Wolfden">
 <meta property="og:title" content="Wolfden: Werewolf with no game master">
 <meta property="og:description" content="Play Werewolf with friends over Discord. Everyone plays: the app deals the roles, runs the night and counts the votes.">
-<meta property="og:url" content="https://temitchi.github.io/wolfden/">
-<meta property="og:image" content="https://temitchi.github.io/wolfden/social.png">
+<meta property="og:url" content="https://playwolfden.pages.dev/">
+<meta property="og:image" content="https://playwolfden.pages.dev/social.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Three illustrated Wolfden role cards: the Seer, the Werewolf and the Villager">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Wolfden: Werewolf with no game master">
 <meta name="twitter:description" content="Play Werewolf with friends over Discord. Everyone plays: the app deals the roles, runs the night and counts the votes.">
-<meta name="twitter:image" content="https://temitchi.github.io/wolfden/social.png">
+<meta name="twitter:image" content="https://playwolfden.pages.dev/social.png">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23141a2e'/%3E%3Ccircle cx='32' cy='32' r='18' fill='%23efe6cf'/%3E%3Ccircle cx='40' cy='26' r='16' fill='%23141a2e'/%3E%3C/svg%3E">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>Wolfden: Werewolf with no game master</title>
@@ -402,7 +402,7 @@ a.feedback{color:var(--gold);text-decoration:underline;text-underline-offset:3px
 //      Change it when you move to your own domain, then run `python build.py`.
 // feedbackUrl: where the "Send feedback" buttons go.
 const SITE_CONFIG = {
-  url: 'https://temitchi.github.io/wolfden/',
+  url: 'https://playwolfden.pages.dev/',
   feedbackUrl: 'https://tally.so/r/BEGEdQ',
   version: '0.9',
 };
@@ -1600,6 +1600,34 @@ const LS = {
 const rid = (n = 10) => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => (b % 36).toString(36)).join('');
 const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[b % 24]).join('');
 
+// Old address: send people from GitHub Pages to wherever site-config.js says the game lives now.
+(() => { try {
+  const target = new URL(SITE_CONFIG.url);
+  if (location.hostname.endsWith('.github.io') && location.hostname !== target.hostname) location.replace(target.href + location.search + location.hash);
+} catch {} })();
+
+// ---------- connection helpers (TURN relay) ----------
+// /api/turn (a Cloudflare Pages Function) gives short-lived relay logins. If it isn't there
+// (GitHub Pages, opening the file directly, not set up yet) the game uses direct connections only.
+const ICE = { servers: null, at: 0, ttl: 0, pending: null };
+function fetchIce() {
+  if (ICE.pending) return ICE.pending;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost') return Promise.resolve();
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 2500);
+  ICE.pending = fetch('api/turn', { signal: ctl.signal, cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(d => { if (d && Array.isArray(d.iceServers) && d.iceServers.length) { ICE.servers = d.iceServers; ICE.at = Date.now(); ICE.ttl = (d.ttl || 3600) * 1000; } })
+    .catch(() => {}).finally(() => { clearTimeout(t); ICE.pending = null; });
+  return ICE.pending;
+}
+// wait (briefly) for fresh relay details before opening a connection
+function iceReady() {
+  if (ICE.servers && Date.now() - ICE.at < ICE.ttl / 2) return Promise.resolve();
+  return Promise.race([fetchIce(), new Promise(r => setTimeout(r, 2600))]);
+}
+const peerOpts = () => ICE.servers ? { debug: 0, config: { iceServers: ICE.servers } } : { debug: 0 };
+fetchIce();
+
 // ---------- tiny DOM helper (all text goes through textContent) ----------
 function h(tag, attrs, ...kids) {
   const [t, ...cls] = tag.split('.');
@@ -1637,7 +1665,10 @@ const Store = (() => {
   let lic = LS.get(KEY) || [];                       // [{ key, product, via, checked }]
   const save = () => LS.set(KEY, lic);
   const on = C.shopEnabled !== false;
+  // shopEnabled:false = purely free build: no shop, no paid roles or cosmetics, even on devices that own them.
+  // Saved licences are kept, so they come back when the shop is switched on.
   const owned = () => new Set(on ? lic.map(l => l.product) : []);
+  const visible = () => on;
   const has = p => owned().has(p);
   const packs = () => Object.entries(C.products).filter(([k, p]) => p.kind === 'roles' && has(k)).map(([, p]) => p.pack);
 
@@ -1711,7 +1742,7 @@ const Store = (() => {
   }
   setTimeout(refresh, 3000);
 
-  return { C, on, has, packs, style, setStyle, redeem, remove, list: () => lic.slice(), BACK_NEEDS, FRAME_NEEDS, FRAME_NAMES, can };
+  return { C, on, visible, has, packs, style, setStyle, redeem, remove, list: () => lic.slice(), BACK_NEEDS, FRAME_NEEDS, FRAME_NAMES, can };
 })();
 
 // called when what you own or your look changes
@@ -1777,7 +1808,7 @@ function startHosting(name, resume) {
   host.settings.allowed = { ...E.defaultSettings(4).allowed, ...(host.settings.allowed || {}) };
   allowOwnedPackRoles();
   ui.myId = 'host'; ui.code = host.code;
-  openHostPeer(0);
+  iceReady().then(() => openHostPeer(0));
 }
 
 const OPEN_TIMEOUT = 6000;
@@ -1787,7 +1818,7 @@ function openHostPeer(attempt = 0) {
   if (!host) return;
   ui.waitSince ||= Date.now();
   let opened = false;
-  const peer = new Peer(PREFIX + host.code, { debug: 0 });
+  const peer = new Peer(PREFIX + host.code, peerOpts());
   host.peer = peer;
   const retry = (msg, delay) => {
     clearTimeout(timer);
@@ -2092,7 +2123,7 @@ function syncPublic() {
 function pubRegister(slot) {
   if (!host || slot >= PUB_SLOTS) { if (host) { host.pubPending = false; toast('All public room slots are busy right now. Try again later.'); } return; }
   host.pubPending = true;
-  const peer = new Peer(PREFIX + 'pub-' + slot, { debug: 0 });
+  const peer = new Peer(PREFIX + 'pub-' + slot, peerOpts());
   const giveUp = setTimeout(() => { try { peer.destroy(); } catch {} if (host && host.pubPending && !host.pub) pubRegister(slot + 1); }, OPEN_TIMEOUT);
   peer.on('open', () => {
     clearTimeout(giveUp);
@@ -2132,13 +2163,13 @@ function joinRoom(code, name) {
   client = { code, name, token, dead: false, joined: false };
   ui.isHost = false; ui.code = code; ui.screen = 'connecting'; ui.status = 'Finding room ' + code + '…';
   ui.waitSince = Date.now(); render();
-  openClientPeer(0);
+  iceReady().then(() => openClientPeer(0));
 }
 
 function openClientPeer(attempt) {
   if (!client || client.dead) return;
   let opened = false;
-  const peer = new Peer({ debug: 0 });
+  const peer = new Peer(peerOpts());
   client.peer = peer;
   const retry = (msg, delay) => {
     clearTimeout(timer);
@@ -2367,7 +2398,7 @@ function startBrowse(name) {
   stopBrowse();
   browse = { name, rooms: {}, done: false, failed: false };
   ui.screen = 'browse'; ui.error = ''; render();
-  const peer = new Peer({ debug: 0 }); browse.peer = peer;
+  const peer = new Peer(peerOpts()); browse.peer = peer;
   const failT = setTimeout(() => { if (browse && browse.peer === peer && !peer.open) { browse.failed = true; browse.done = true; render(); } }, 10000);
   peer.on('open', () => {
     clearTimeout(failT);
@@ -2444,6 +2475,23 @@ async function shareInvite(code) {
   catch { prompt('Copy this invite link:', url); }
 }
 
+// ---------- private unlock links: ?unlock=WD1-…,WD1-… ----------
+(async () => {
+  const raw = new URLSearchParams(location.search).get('unlock');
+  if (!raw) return;
+  try { history.replaceState(null, '', location.href.split('?')[0].split('#')[0] + (ui.invite ? '?room=' + ui.invite : '')); } catch {}
+  if (!Store.on) return;                       // free build: unlock links do nothing
+  const got = [], bad = [];
+  for (const code of raw.split(',').map(c => c.trim()).filter(Boolean)) {
+    const r = await Store.redeem(code);
+    if (r.ok) got.push(r.title); else if (!/already/.test(r.error)) bad.push(r.error);
+  }
+  if (got.length) toast('Unlocked on this device: ' + got.join(', '));
+  else if (!bad.length) toast('Everything in that link is already unlocked here.');
+  if (bad.length) toast(bad[0]);
+  render();
+})();
+
 // ---------- feedback ----------
 const SC = (typeof SITE_CONFIG !== 'undefined' && SITE_CONFIG) || {};
 function feedbackUrl() {
@@ -2494,7 +2542,7 @@ function render() {
   document.body.className = inGame ? (v.phase === 'night' ? 'night' : v.phase === 'over' ? 'over' : 'day') : 'night';
   $app.replaceChildren(...[
     ui.status && ui.screen !== 'connecting' && v ? waitBox(false) : null,
-    ui.screen === 'shop' && Store.on ? shopScreen()
+    ui.screen === 'shop' && Store.visible() ? shopScreen()
     : ui.screen === 'home' ? homeScreen()
     : ui.screen === 'browse' && browse ? browseScreen()
     : ui.screen === 'connecting' || !v ? waitBox(true)
@@ -2532,7 +2580,7 @@ function homeScreen() {
       h('div.row.split2', {},
         h('button.secondary', { onclick: () => { const n = getName(); if (n) { LS.del('wolfden-host'); startHosting(n, false); } } }, 'Host a game'),
         h('button.secondary', { onclick: () => { const n = getName(); if (n) startBrowse(n); } }, 'Find a public game'))),
-    !Store.on ? null : h('button.shoplink', { onclick: () => { if (nameIn.value.trim()) LS.set('wolfden-name', nameIn.value.trim()); ui.shopFrom = 'home'; ui.screen = 'shop'; render(); } },
+    !Store.visible() ? null : h('button.shoplink', { onclick: () => { if (nameIn.value.trim()) LS.set('wolfden-name', nameIn.value.trim()); ui.shopFrom = 'home'; ui.screen = 'shop'; render(); } },
       h('span.mini.stack', {}, ART.emblem('witch')), h('span', {}, h('b', {}, 'Shop'), h('span.muted.small', {}, ' New roles, card backs and more')),
       Store.packs().length || Store.has('cosmetics') || Store.has('supporter') ? h('span.chip.me', {}, 'Owned items') : null),
     savedHost && Date.now() - savedHost.saved < 12 * 3600e3 ?
@@ -2564,7 +2612,7 @@ function lobbyScreen(v) {
   const openShop = () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); };
   const rare = k => R[k].weight === 1 ? h('span.rare', {}, 'rare') : null;
   const groups = [['Roles', E.BASE_SPECIALS.filter(k => k !== 'werewolf'), null],
-    ...(Store.on ? [['Night Terrors', E.PACKS.nightTerrors, 'nightTerrors'], ['Whispers', E.PACKS.whispers, 'whispers']] : [])];
+    ...[['Night Terrors', E.PACKS.nightTerrors, 'nightTerrors'], ['Whispers', E.PACKS.whispers, 'whispers']].filter(([, , pk]) => Store.on || packs.includes(pk))];
   const groupHead = (title, pk) => h('h3.packhead', {}, title, pk ? (packs.includes(pk) ? h('span.chip.me', {}, isHost ? 'owned' : 'unlocked by host')
     : isHost ? h('button.ghost.sm', { onclick: openShop }, 'Unlock') : h('span.chip', {}, 'not owned by host')) : null);
   const chipRole = k => h('button.rolechip', { class: (s.allowed[k] ? 'on ' : '') + (locked(k) ? 'locked' : ''), disabled: !isHost || locked(k),
@@ -2626,9 +2674,9 @@ function lobbyScreen(v) {
       toggle('doctorSelf', 'The Doctor may protect themselves'),
       toggle('doctorNoRepeat', 'The Doctor can’t protect the same person two nights running')),
     h('details.sheet.how', {}, h('summary', {}, 'What each role does'),
-      h('div.guide', {}, Object.keys(R).filter(k => Store.on || !R[k].pack).map(k => h('div.gitem', {}, mini(k), h('p', {}, h('b', {}, R[k].name + '. '), R[k].blurb,
+      h('div.guide', {}, Object.keys(R).filter(k => Store.on || !R[k].pack || (v.packs || []).includes(R[k].pack)).map(k => h('div.gitem', {}, mini(k), h('p', {}, h('b', {}, R[k].name + '. '), R[k].blurb,
         h('span.muted.small', {}, ` (${R[k].team === 'outcast' ? 'Outcast' : R[k].team === 'wolves' ? 'Wolf team' : 'Village'}${R[k].pack ? ', ' + packName(R[k].pack) + ' pack' : ''}${R[k].weight === 1 ? ', rare' : ''})`)))))),
-    Store.on ? h('div.row.center-row', {}, h('button.link', { onclick: () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); } }, 'Shop: roles, card backs and frames')) : null,
+    Store.visible() ? h('div.row.center-row', {}, h('button.link', { onclick: () => { ui.shopFrom = 'room'; ui.screen = 'shop'; render(); } }, Store.on ? 'Shop: roles, card backs and frames' : 'Your items: card backs and frames')) : null,
     h('p.center-text.small', {}, feedbackLink('Something not working? Send feedback')),
     isHost ? h('div.sticky', {},
       v.setupError ? h('p.err.small', {}, v.setupError) : null,
