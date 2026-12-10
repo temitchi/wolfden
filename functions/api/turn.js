@@ -16,7 +16,7 @@ export async function onRequestGet({ request, env }) {
   const site = request.headers.get('Sec-Fetch-Site');
   if (site === 'cross-site' || site === 'same-site') return reply({ iceServers: null }, 403);
 
-  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return reply({ iceServers: null });
+  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return reply({ iceServers: null, sees: Object.keys(env).filter(k => k !== 'ASSETS') });
 
   try {
     const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`, {
