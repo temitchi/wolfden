@@ -13,9 +13,12 @@ const reply = (body, status = 200) => new Response(JSON.stringify(body), {
 });
 
 export async function onRequestGet({ request, env }) {
-  // Don't hand these out to scripts on other websites (opening the address yourself is fine).
-  const site = request.headers.get('Sec-Fetch-Site');
-  if (site === 'cross-site' || site === 'same-site') return reply({ iceServers: null }, 403);
+  // Don't hand these out to scripts on other websites. Opening the address yourself is fine,
+  // even by clicking a link to it from somewhere else.
+  const site = request.headers.get('Sec-Fetch-Site'), mode = request.headers.get('Sec-Fetch-Mode');
+  if ((site === 'cross-site' || site === 'same-site') && mode !== 'navigate') {
+    return reply({ iceServers: null, problem: 'only the game itself can ask for these' }, 403);
+  }
 
   // trim() removes stray spaces or line breaks picked up when pasting
   const id = (env.TURN_KEY_ID || '').trim();
